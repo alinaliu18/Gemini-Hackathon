@@ -20,7 +20,8 @@ per model per key per day, so pace it and spread runs over days:
   ./.venv/bin/python eval/split_timing.py --mock --config all   # checks the harness with fake latencies, no model calls
 
 Every run is appended to eval/split_timing.csv (mock runs to eval/split_timing_mock.csv) with the model that answered,
-because a run where the fallback model answered is not comparable with the others.
+because a run where the fallback model answered is not comparable with the others, the slowest single model call, and
+every failed try with its reason and seconds (from backend.with_client's log). Rows before 2026-12-20 00:30 have neither.
 """
 import argparse, csv, os, random, statistics, subprocess, sys, tempfile, time
 from datetime import datetime
@@ -58,7 +59,7 @@ def run_once(name, mock=False):
     budget, pipelined = CONFIGS[name]
     saved = dict(config.THINKING_BUDGET)
     config.THINKING_BUDGET.update({"transcribe": budget, "interpret": budget})
-    models = set()
+    models, fallbacks, durations, keep = set(), [], [], None
     try:
         if mock:
             import threading, itertools
@@ -72,9 +73,16 @@ def run_once(name, mock=False):
             session.interpret = lambda *a: {"score": 70, "dimensions": {"content": {"score": 70, "observation": "", "evidence": []}},
                                             "strengths": [], "improvements": [], "score_coverage": 1, "not_measured": []}
         else:
-            import backend
+            import backend, logging
+            class Keep(logging.Handler):
+                def emit(self, record):
+                    fallbacks.append(record.getMessage()[:140])  # model, key number, reason, seconds, error text
+            keep = Keep()
+            backend.MODEL_LOG.addHandler(keep)
             def call(fn):
+                t = time.time()
                 out, model = backend.with_client(fn)
+                durations.append(time.time() - t)
                 models.add(model)
                 return out, model
         with tempfile.TemporaryDirectory() as tmp:
@@ -90,9 +98,12 @@ def run_once(name, mock=False):
             total = time.time() - t0
     finally:
         config.THINKING_BUDGET.clear(); config.THINKING_BUDGET.update(saved)
+        if keep:
+            backend.MODEL_LOG.removeHandler(keep)
     return {"config": name, "total_s": round(total, 2), "first_feedback_streamed_s": round(first or total, 2),
             "first_feedback_unstreamed_s": round(total, 2), "answers": len(report.get("answers", [])),
-            "models": "+".join(sorted(models)) or "mock"}
+            "models": "+".join(sorted(models)) or "mock", "slowest_call_s": round(max(durations), 2) if durations else "",
+            "fallbacks": "; ".join(fallbacks)}
 
 
 def summary(path):
