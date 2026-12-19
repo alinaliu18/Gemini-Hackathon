@@ -53,6 +53,7 @@ def live_config(instruction):
     """The whole session config, locked into the token so the browser cannot change the instructions."""
     return {
         "response_modalities": ["AUDIO"],
+        "temperature": config.MAX_TEMPERATURE,
         "system_instruction": instruction,
         "input_audio_transcription": {},
         "output_audio_transcription": {},

@@ -31,4 +31,29 @@ def retired(client, model):
     return "ok"
 assert backend.with_client(retired) == ("ok", config.FALLBACK_MODELS[-1]) and len(set(calls)) == 1 + len(config.FALLBACK_MODELS)
 
+# A reply the model did not finish, or that does not parse, is tried again on the next key with the same model.
+from types import SimpleNamespace as NS
+reply = lambda text, why="STOP": NS(text=text, candidates=[NS(finish_reason=NS(name=why))])
+assert config.reply_json(reply('{"a": 1}')) == {"a": 1}
+for bad in (reply('{"a": 1, "b"'), reply('{"a": 1}', "MAX_TOKENS"), reply(None, "SAFETY")):
+    try:
+        config.reply_json(bad)
+        raise AssertionError("a broken reply must raise BadReply")
+    except config.BadReply as e:
+        assert "characters" in str(e)
+calls.clear()
+def broken_once(client, model):
+    calls.append((client, model))
+    if client == "key1":
+        raise config.BadReply("reply is not valid JSON")
+    return "ok"
+import logging
+seen = []
+class Keep(logging.Handler):
+    def emit(self, record): seen.append(record.getMessage())
+backend.MODEL_LOG.addHandler(Keep())
+assert backend.with_client(broken_once) == ("ok", config.MODEL_ID)
+assert calls == [("key1", config.MODEL_ID), ("key2", config.MODEL_ID)]
+assert "key 1: bad reply" in seen[0] and "key 2: answered" in seen[1], seen
+
 print("ALL OK")

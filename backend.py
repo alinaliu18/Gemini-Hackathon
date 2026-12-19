@@ -2,6 +2,7 @@ import os
 import io
 import csv
 import json
+import logging
 import time
 import queue
 import tempfile
@@ -94,22 +95,45 @@ CLIENTS = [genai.Client(api_key=k, http_options=types.HttpOptions(retry_options=
 TOKEN_CLIENTS = [genai.Client(api_key=k, http_options={'api_version': 'v1alpha'}) for k in API_KEYS]  # tokens are v1alpha-only
 
 
+def fail_reason(e):
+    """Why a model call failed, if it is worth trying again elsewhere: 'quota' and 'bad reply' -> next key, same model;
+    'overloaded' and 'retired' -> next model. None means a real error, raised as it is."""
+    msg = str(e)
+    if isinstance(e, config.BadReply):
+        return 'bad reply'
+    if '429' in msg or 'RESOURCE_EXHAUSTED' in msg:
+        return 'quota'
+    if '503' in msg or 'UNAVAILABLE' in msg:
+        return 'overloaded'
+    if '404' in msg or 'NOT_FOUND' in msg:
+        return 'retired'
+    return None
+
+
+MODEL_LOG = logging.getLogger('maestro.models')
+
+
 def with_client(fn):
-    """Return (fn(client, model), model). 429 quota -> next key; 503 overload / 404 retired model -> next model."""
-    last = None
+    """Return (fn(client, model), model), trying the next key or the next model by fail_reason. Every failed try is logged
+    with the model, the key's number, the reason and how long it took, and so is the answer that came after one."""
+    last, failed = None, False
     for model in [config.MODEL_ID, *config.FALLBACK_MODELS]:
-        for client in CLIENTS:
+        for n, client in enumerate(CLIENTS, 1):
+            t = time.time()
             try:
-                return fn(client, model), model
+                out = fn(client, model)
             except Exception as e:  # google-genai raises APIError subclasses; match on the status text
-                msg = str(e)
-                if '429' in msg or 'RESOURCE_EXHAUSTED' in msg:
-                    last = e
-                    continue
-                if '503' in msg or 'UNAVAILABLE' in msg or '404' in msg or 'NOT_FOUND' in msg:  # overloaded or retired model
-                    last = e
+                why = fail_reason(e)
+                if why is None:
+                    raise
+                MODEL_LOG.warning("%s key %d: %s after %.1fs (%s)", model, n, why, time.time() - t, str(e)[:160])
+                last, failed = e, True
+                if why in ('overloaded', 'retired'):  # the same for every key, so skip to the next model
                     break
-                raise
+                continue
+            if failed:
+                MODEL_LOG.warning("%s key %d: answered after %.1fs", model, n, time.time() - t)
+            return out, model
     raise last
 
 
@@ -287,7 +311,7 @@ def question_route():
         prompt += f"\nThe question must give the candidate a direct chance to practice {plan['how']}."
     try:
         text, _ = with_client(lambda c, m: c.models.generate_content(model=m, contents=prompt,
-                                                                     config={"temperature": 0.9}).text)
+                                                                     config={"temperature": config.MAX_TEMPERATURE}).text)
         return jsonify({"question": text.strip().strip('"')})
     except Exception as e:
         app.logger.exception("question failed")

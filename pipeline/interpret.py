@@ -5,7 +5,6 @@ Principles:
 - Report observable behaviour only; never infer emotions ("nervous", "not confident").
 - Every feedback item must cite a timestamp plus a verbatim quote or a signal value; unverifiable items are dropped.
 """
-import json
 import re
 
 from . import config
@@ -97,6 +96,24 @@ Return ONLY JSON:
  "improvements": [{"text": "...", "tip": "...", "evidence": [...]}],
  "congruence":   [{"text": "moment where words and delivery point different ways, stated as observation", "evidence": [...]}]}
 """
+
+
+# The same shape as the JSON in PROMPT, given to the model as a schema: Gemini then can only write JSON that parses and has
+# these fields. The rules on what goes inside (evidence must be a real quote, no emotion words) are still checked in validate().
+_EVIDENCE = {"type": "array", "items": {"type": "object", "properties": {
+    "t": {"type": "string"}, "quote": {"type": "string"}, "signal": {"type": "string"}}, "required": ["t"]}}
+_DIM = {"type": "object", "properties": {"score": {"type": ["integer", "null"], "minimum": 0, "maximum": 100},
+                                          "observation": {"type": "string"}, "evidence": _EVIDENCE},
+        "required": ["score", "observation", "evidence"]}
+_ITEM = {"type": "object", "properties": {"text": {"type": "string"}, "evidence": _EVIDENCE}, "required": ["text", "evidence"]}
+FEEDBACK_SCHEMA = {"type": "object", "properties": {
+    "dimensions": {"type": "object", "properties": {k: _DIM for k in ("content", "structure", "clarity", "presence")},
+                   "required": ["content", "structure", "clarity", "presence"]},
+    "strengths": {"type": "array", "items": _ITEM},
+    "improvements": {"type": "array", "items": {**_ITEM, "properties": {**_ITEM["properties"], "tip": {"type": "string"}},
+                                                "required": ["text", "tip", "evidence"]}},
+    "congruence": {"type": "array", "items": _ITEM}},
+    "required": ["dimensions", "strengths", "improvements", "congruence"]}
 
 
 def build_facts(question, goal, focus, resume, segments, audio_m, text_m, video, clarity_scorable):
@@ -191,8 +208,9 @@ def interpret(client, model, question, goal, resume, segments, audio_m, text_m, 
     facts = build_facts(question, goal, focus, resume, segments, audio_m, text_m, video if has_video else None, clarity_scorable)
     resp = client.models.generate_content(
         model=model, contents=[PROMPT, facts],
-        config={"response_mime_type": "application/json", "temperature": 0.2, **config.thinking(model, "interpret")})
-    raw = json.loads(resp.text.replace("```json", "").replace("```", "").strip())
+        config={"response_mime_type": "application/json", "response_json_schema": FEEDBACK_SCHEMA, "temperature": 0.2,
+                **config.thinking(model, "interpret")})
+    raw = config.reply_json(resp)
     clean, dropped = validate(raw if isinstance(raw, dict) else {}, segments, clarity_scorable, has_video)
     clean["dimensions"].update({
         "pacing": score_pacing(text_m, audio_m, goal),

@@ -1,6 +1,8 @@
 """Tunable thresholds and weights. Initial values are assumptions: calibrate them against human-rated samples (eval/)."""
+import json
 
 MODEL_ID = "gemini-2.5-flash"
+MAX_TEMPERATURE = 0.3  # every model call, the live interviewer included, stays at or below this (tests/test_temperature.py)
 FALLBACK_MODELS = ["gemini-flash-latest", "gemini-3.5-flash-lite"]  # tried in order when a model is overloaded (503) or retired (404)
 # Thinking tokens cost seconds. Transcription needs none; the feedback JSON needs only a little. Applies to gemini-2.5 models;
 # the fallback models decide for themselves.
@@ -12,6 +14,24 @@ def thinking(model, stage):
     measures the report with thinking left on."""
     budget = THINKING_BUDGET[stage]
     return {"thinking_config": {"thinking_budget": budget}} if budget is not None and model.startswith("gemini-2.5") else {}
+
+
+class BadReply(ValueError):
+    """The model answered, but not with usable JSON. backend.with_client retries it on the next key, then the next model."""
+
+
+def reply_json(resp):
+    """The JSON in a model reply. A reply the model did not finish, or that does not parse, raises BadReply saying why,
+    never what it said (it quotes the candidate)."""
+    cands = getattr(resp, "candidates", None) or []
+    why = getattr(getattr(cands[0], "finish_reason", None), "name", None) if cands else None
+    text = resp.text or ""
+    if why not in (None, "STOP"):
+        raise BadReply(f"reply stopped early ({why}) after {len(text)} characters")
+    try:
+        return json.loads(text.replace("```json", "").replace("```", "").strip())
+    except ValueError as e:
+        raise BadReply(f"reply is not valid JSON: {e}, {len(text)} characters") from None
 
 
 LIVE_MODEL = "gemini-3.8-live"  # realtime voice interviewer (Live API)

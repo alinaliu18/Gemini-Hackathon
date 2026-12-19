@@ -1,5 +1,4 @@
 """Verbatim transcription with timestamps, so every piece of feedback can point back to what was said."""
-import json
 from pathlib import Path
 
 from google.genai import types
@@ -26,6 +25,11 @@ def to_seconds(ts):
     return secs
 
 
+# Given to the model as a schema so the reply always parses; the times are still checked below.
+SEGMENTS_SCHEMA = {"type": "array", "items": {"type": "object", "properties": {
+    "start": {"type": "string"}, "end": {"type": "string"}, "text": {"type": "string"}}, "required": ["start", "end", "text"]}}
+
+
 def transcribe(client, model, audio_path, mime_type):
     """Send audio to Gemini and return sorted, sanity-checked [{start, end, text}] segments."""
     data = Path(audio_path).read_bytes()
@@ -34,9 +38,10 @@ def transcribe(client, model, audio_path, mime_type):
     resp = client.models.generate_content(
         model=model,
         contents=[PROMPT, audio],
-        config={"response_mime_type": "application/json", "temperature": 0, **config.thinking(model, "transcribe")},
+        config={"response_mime_type": "application/json", "response_json_schema": SEGMENTS_SCHEMA, "temperature": 0,
+                **config.thinking(model, "transcribe")},
     )
-    raw = json.loads(resp.text.replace("```json", "").replace("```", "").strip())
+    raw = config.reply_json(resp)
     segs = []
     for s in raw if isinstance(raw, list) else []:
         try:

@@ -53,6 +53,11 @@ def _words(text):
     return len((text or "").split())
 
 
+# Given to the model as a schema: the reply always parses and can only name the three known gaps.
+DECISION_SCHEMA = {"type": "object", "properties": {"missing": {"type": "array", "items": {"type": "string", "enum": list(MISSING)}},
+                                                    "ask": {"type": "string"}}, "required": ["missing", "ask"]}
+
+
 def parse(raw):
     """The model's JSON, reduced to (missing items in asking order, the suggested question). Bad output reads as
     'nothing missing', so a broken reply moves the interview on rather than asking a strange question."""
@@ -72,7 +77,8 @@ def model_decision(call, question, answer, asked):
                            answer=(answer or "").strip()[:4000] or "(nothing)")
     raw, _ = call(lambda c, m: c.models.generate_content(
         model=m, contents=prompt,
-        config={"response_mime_type": "application/json", "temperature": 0, **config.thinking(m, "followup")}).text)
+        config={"response_mime_type": "application/json", "response_json_schema": DECISION_SCHEMA, "temperature": 0,
+                **config.thinking(m, "followup")}).text)
     return parse(raw)
 
 

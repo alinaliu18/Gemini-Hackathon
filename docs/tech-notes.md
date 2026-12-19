@@ -62,7 +62,7 @@
 
 **503、UNAVAILABLE、404、NOT_FOUND 是模型问题**，这个模型对所有 key 都是一样的，所以不浪费时间试别的 key，直接跳到下一个模型。
 
-**其他错误直接抛出去，不吞。** 这一条最重要。参数写错、JSON 格式错，如果也被当成额度问题去重试，真正的 bug 会被藏起来，表现成「变慢了」而不是「报错了」。
+**其他错误直接抛出去，不吞。** 这一条最重要。参数写错这类代码 bug，如果也被当成额度问题去重试，真正的 bug 会被藏起来，表现成「变慢了」而不是「报错了」。模型偶尔回了一段坏掉的 JSON 不算代码 bug，见第 7 节。
 
 还有一个细节，SDK 自带的重试在 503 上会退避等大约 2 分钟。用户不可能等。所以把 `attempts` 设成 2，剩下的交给换模型。
 
@@ -188,3 +188,37 @@ Live 面试的 token 是另一条路径，用 v1alpha，只轮换 key，不换�
 模型版 `--model` 还没跑，原因同上，没有 key。跑的时候它会同时打印每次决定的耗时中位数，这个数就是加到停顿上的时间。
 
 **英文怎么说。** A follow-up decision pushed from the side would have had about half a second to arrive before the interviewer started talking, so I made it a tool the interviewer calls and waits on. A text model decides what the answer lacks, a specific example, the candidate's own action, or a number, and the code caps follow-ups at two. If the decision takes longer than two seconds, it falls back to the old one follow-up rule and logs the timeout.
+
+---
+
+## 7 模型回复坏了和换模型，怎么防住
+
+### 问题是什么
+
+12 月 20 日用免费 key 跑拆开计时，出了两件事。一件是模型给某一道题写的反馈 JSON 解析不了，报错是 Expecting ',' delimiter，位置在第 2578 个字符。一道题失败，整份报告就跟着失败，用户只看到一行 Backend Error。另一件是五次里有三次中途换到了备用模型，最慢一份报告 278 秒才出齐，但代码没记为什么换，分不清是过载还是额度。
+
+那次 JSON 为什么坏，查不到。当时只要求了 JSON，没给 schema，也没存停止原因。可能是模型写出了不合法的 JSON，比如引用原话时引号没转义，也可能是回复没写完就停了。
+
+### 怎么做的
+
+**每个要 JSON 的调用都给 schema。** 反馈、转写、追问判断三处都加了 `response_json_schema`，形状和提示词里写的 JSON 一样。Google 的结构化输出文档写明，给了 schema，输出是语法正确的 JSON，但值对不对仍要自己检查。所以 `validate()` 里的规则一条没删，证据必须是原话，不许出现情绪词。追问判断的 schema 还把缺的东西限定成三个固定值。
+
+**回复没写完也算坏。** `config.reply_json` 先看模型为什么停。不是正常写完，比如长度到上限或者被安全过滤截断，就直接报 `BadReply` 写明原因，不去解析半截 JSON。解析失败也报 `BadReply`。报错里只写原因和字数，不写内容，因为内容里有候选人的原话。
+
+**坏回复换下一个 key 重试。** `with_client` 把 `BadReply` 和 429 放一类，同一个模型换下一个 key 再要一次，三个 key 都坏才换下一个模型。这和第 2 节的不吞错误不矛盾。参数写错这类代码 bug 照样直接抛出。坏回复是模型偶尔抽样出错，而且每一次都记日志，不会被藏起来。
+
+**每次失败都记下来。** `with_client` 每失败一次，就往 `maestro.models` 日志写一行，记模型、第几个 key、原因、花了几秒。失败之后最终答上来的那一次也记。拆开计时工具把这些写进结果表的 `fallbacks` 列，另加一列 `slowest_call_s` 记最慢的一次调用。原因分四种，quota 是额度用完，overloaded 是过载，retired 是模型下线，bad reply 是回复坏了。
+
+**temperature 不超过 0.3。** `config.MAX_TEMPERATURE` 是 0.3。原来 Quick Practice 出题用 0.9，Live 面试官没设，用的是模型默认值，现在都改成 0.3。反馈 0.2，转写和追问判断 0，不变。`tests/test_temperature.py` 扫描代码里所有写死的 temperature，超过 0.3 就失败。
+
+### 验证
+
+离线测试全部通过，`tests/test_fallback.py` 加了坏回复换 key 的检查。真 API 上，两个备用模型各用反馈 schema 调了一次，主模型用追问判断的 schema 调了一次，都接受了，返回的 JSON 都能解析。主模型带 schema 完整跑了一份报告，16.6 秒出齐，第一条反馈 8.1 秒，没有换模型，这只是一次的数。Live 面试官用带 temperature 0.3 的 token 连了一次，正常问出了第一个问题。
+
+### 被追问怎么答
+
+**schema 能不能保证不坏。** 能保证 JSON 语法正确，Google 文档原话是 output is syntactically correct JSON。保证不了回复一定写完，所以还要看停止原因。也保证不了内容对，所以 `validate()` 还在。
+
+**为什么坏了不直接换模型。** 坏回复是这一次抽样的问题，不是这个模型不能用。同一个模型再要一次最省事，结果也和其他回答可比。
+
+**英文怎么说。** Every call that expects JSON now sends a schema, so Gemini can only return JSON that parses. A reply that stopped early or still fails to parse is treated like a quota error and retried on the next key with the same model, and every failed try is logged with the model, the key number, the reason and how long it took. Temperature is capped at 0.3 everywhere, and a test fails if any call goes above it.
