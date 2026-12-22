@@ -12,9 +12,10 @@ already talking. As a tool, the interviewer asks for the decision and waits for 
 added to the pause the candidate hears, so it has a timeout: past FOLLOWUP_TIMEOUT_S the old rule applies (one follow-up
 per question) and the timeout is recorded, so how often it happens can be counted.
 """
-import json
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+
+import fastjsonschema
 
 from . import config, store
 
@@ -53,33 +54,26 @@ def _words(text):
     return len((text or "").split())
 
 
-# Given to the model as a schema: the reply always parses and can only name the three known gaps.
 DECISION_SCHEMA = {"type": "object", "properties": {"missing": {"type": "array", "items": {"type": "string", "enum": list(MISSING)}},
                                                     "ask": {"type": "string"}}, "required": ["missing", "ask"]}
 
 
-def parse(raw):
-    """The model's JSON, reduced to (missing items in asking order, the suggested question). Bad output reads as
-    'nothing missing', so a broken reply moves the interview on rather than asking a strange question."""
-    try:
-        data = json.loads(raw) if isinstance(raw, str) else (raw or {})
-    except ValueError:
-        return [], ""
-    said = data.get("missing") if isinstance(data, dict) else None
-    missing = [m for m in MISSING if isinstance(said, list) and m in said]
-    ask = data.get("ask") if isinstance(data, dict) and isinstance(data.get("ask"), str) else ""
-    return missing, ask.strip()[:240]
+_validate_decision = fastjsonschema.compile(DECISION_SCHEMA)
 
 
 def model_decision(call, question, answer, asked):
     """(missing, ask) from the text model. `call` is backend.with_client."""
     prompt = PROMPT.format(question=(question or "").strip()[:600] or "(not given)", asked=asked,
                            answer=(answer or "").strip()[:4000] or "(nothing)")
-    raw, _ = call(lambda c, m: c.models.generate_content(
-        model=m, contents=prompt,
-        config={"response_mime_type": "application/json", "response_json_schema": DECISION_SCHEMA, "temperature": 0,
-                **config.thinking(m, "followup")}).text)
-    return parse(raw)
+    def request(client, model):
+        reply = client.models.generate_content(
+            model=model, contents=prompt,
+            config={"response_mime_type": "application/json", "response_json_schema": DECISION_SCHEMA, "temperature": 0,
+                    **config.thinking(model, "followup")})
+        return config.reply_json(reply, _validate_decision)
+
+    data, _ = call(request)
+    return [gap for gap in MISSING if gap in data["missing"]], data["ask"].strip()[:240]
 
 
 def fallback(asked, source):

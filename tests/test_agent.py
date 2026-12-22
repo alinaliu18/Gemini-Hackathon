@@ -29,13 +29,21 @@ assert (d0["action"], d0["source"]) == ("follow_up", "timeout_fallback") and d1[
 assert d0["ms"] < 400, d0
 d = followup.decide(None, "Q", "x", 0, decider=lambda *a: 1 / 0)
 assert d["source"] == "error_fallback" and d["action"] == "follow_up", d
-# 4) model output is checked, junk means "move on"
-assert followup.parse('{"missing": ["example", "vibes"], "ask": " Which time? "}') == (["example"], "Which time?")
-assert followup.parse("not json") == ([], "") and followup.parse('{"missing": "example"}') == ([], "")
+# 4) Invalid output triggers the existing fallback instead of being logged as a complete answer.
+from types import SimpleNamespace as NS
+def fake_call(fn):
+    client = NS(models=NS(generate_content=lambda **kwargs: NS(text=raw)))
+    return fn(client, "test"), "test"
+
+raw = '{"missing":["own_action","example"],"ask":" Which time? "}'
+assert followup.model_decision(fake_call, "Q", "A", 0) == (["example", "own_action"], "Which time?")
+for raw in ('{"missing":["vibes"],"ask":""}', 'not json', '{"missing":"example"}'):
+    d = followup.decide(fake_call, "Q", "A", 0)
+    assert d["source"] == "error_fallback" and d["action"] == "follow_up", d
 # 5) every decision is recorded, without the answer text
 db = sqlite3.connect(pathlib.Path(tmp) / "maestro.db")
 rows = db.execute("SELECT action, missing, source, answer_words FROM followup_decisions").fetchall()
-assert len(rows) == 6 and ("follow_up", "", "timeout_fallback", 1) in rows, rows
+assert len(rows) == 9 and ("follow_up", "", "timeout_fallback", 1) in rows, rows
 assert "We shipped" not in json.dumps(rows)
 
 # 6) the interviewer is given the tool and told to wait for it

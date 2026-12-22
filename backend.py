@@ -14,7 +14,7 @@ import PyPDF2
 from flask import Flask, request, jsonify, Response, g
 from flask_cors import CORS
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 from pipeline import config
 from pipeline.audio_metrics import analyze_audio
@@ -98,16 +98,10 @@ TOKEN_CLIENTS = [genai.Client(api_key=k, http_options={'api_version': 'v1alpha'}
 def fail_reason(e):
     """Why a model call failed, if it is worth trying again elsewhere: 'quota' and 'bad reply' -> next key, same model;
     'overloaded' and 'retired' -> next model. None means a real error, raised as it is."""
-    msg = str(e)
     if isinstance(e, config.BadReply):
         return 'bad reply'
-    if '429' in msg or 'RESOURCE_EXHAUSTED' in msg:
-        return 'quota'
-    if '503' in msg or 'UNAVAILABLE' in msg:
-        return 'overloaded'
-    if '404' in msg or 'NOT_FOUND' in msg:
-        return 'retired'
-    return None
+    if isinstance(e, errors.APIError):
+        return {429: 'quota', 503: 'overloaded', 404: 'retired'}.get(e.code)
 
 
 MODEL_LOG = logging.getLogger('maestro.models')
@@ -122,11 +116,12 @@ def with_client(fn):
             t = time.time()
             try:
                 out = fn(client, model)
-            except Exception as e:  # google-genai raises APIError subclasses; match on the status text
+            except (errors.APIError, config.BadReply) as e:
                 why = fail_reason(e)
                 if why is None:
                     raise
-                MODEL_LOG.warning("%s key %d: %s after %.1fs (%s)", model, n, why, time.time() - t, str(e)[:160])
+                detail = f" ({e})" if isinstance(e, config.BadReply) else ""
+                MODEL_LOG.warning("%s key %d: %s after %.1fs%s", model, n, why, time.time() - t, detail)
                 last, failed = e, True
                 if why in ('overloaded', 'retired'):  # the same for every key, so skip to the next model
                     break

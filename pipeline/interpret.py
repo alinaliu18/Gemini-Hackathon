@@ -7,6 +7,8 @@ Principles:
 """
 import re
 
+import fastjsonschema
+
 from . import config
 
 EMOTION_WORDS = re.compile(
@@ -98,8 +100,7 @@ Return ONLY JSON:
 """
 
 
-# The same shape as the JSON in PROMPT, given to the model as a schema: Gemini then can only write JSON that parses and has
-# these fields. The rules on what goes inside (evidence must be a real quote, no emotion words) are still checked in validate().
+# validate() separately checks evidence and emotion claims.
 _EVIDENCE = {"type": "array", "items": {"type": "object", "properties": {
     "t": {"type": "string"}, "quote": {"type": "string"}, "signal": {"type": "string"}}, "required": ["t"]}}
 _DIM = {"type": "object", "properties": {"score": {"type": ["integer", "null"], "minimum": 0, "maximum": 100},
@@ -114,6 +115,9 @@ FEEDBACK_SCHEMA = {"type": "object", "properties": {
                                                 "required": ["text", "tip", "evidence"]}},
     "congruence": {"type": "array", "items": _ITEM}},
     "required": ["dimensions", "strengths", "improvements", "congruence"]}
+
+
+_validate_feedback = fastjsonschema.compile(FEEDBACK_SCHEMA)
 
 
 def build_facts(question, goal, focus, resume, segments, audio_m, text_m, video, clarity_scorable):
@@ -210,8 +214,8 @@ def interpret(client, model, question, goal, resume, segments, audio_m, text_m, 
         model=model, contents=[PROMPT, facts],
         config={"response_mime_type": "application/json", "response_json_schema": FEEDBACK_SCHEMA, "temperature": 0.2,
                 **config.thinking(model, "interpret")})
-    raw = config.reply_json(resp)
-    clean, dropped = validate(raw if isinstance(raw, dict) else {}, segments, clarity_scorable, has_video)
+    raw = config.reply_json(resp, _validate_feedback)
+    clean, dropped = validate(raw, segments, clarity_scorable, has_video)
     clean["dimensions"].update({
         "pacing": score_pacing(text_m, audio_m, goal),
         "filler_words": score_fillers(text_m, bool(audio_m["duration_s"])),
