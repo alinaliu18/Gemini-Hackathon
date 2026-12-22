@@ -1,6 +1,7 @@
 """Verbatim transcription with timestamps, so every piece of feedback can point back to what was said."""
 from pathlib import Path
 
+import fastjsonschema
 from google.genai import types
 
 from . import config
@@ -25,9 +26,11 @@ def to_seconds(ts):
     return secs
 
 
-# Given to the model as a schema so the reply always parses; the times are still checked below.
 SEGMENTS_SCHEMA = {"type": "array", "items": {"type": "object", "properties": {
     "start": {"type": "string"}, "end": {"type": "string"}, "text": {"type": "string"}}, "required": ["start", "end", "text"]}}
+
+
+_validate_segments = fastjsonschema.compile(SEGMENTS_SCHEMA)
 
 
 def transcribe(client, model, audio_path, mime_type):
@@ -41,9 +44,9 @@ def transcribe(client, model, audio_path, mime_type):
         config={"response_mime_type": "application/json", "response_json_schema": SEGMENTS_SCHEMA, "temperature": 0,
                 **config.thinking(model, "transcribe")},
     )
-    raw = config.reply_json(resp)
+    raw = config.reply_json(resp, _validate_segments)
     segs = []
-    for s in raw if isinstance(raw, list) else []:
+    for s in raw:
         try:
             start, end, text = to_seconds(s["start"]), to_seconds(s["end"]), str(s["text"]).strip()
         except (KeyError, TypeError, ValueError):

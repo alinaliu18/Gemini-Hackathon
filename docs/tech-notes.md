@@ -203,11 +203,11 @@ Live 面试的 token 是另一条路径，用 v1alpha，只轮换 key，不换�
 
 **每个要 JSON 的调用都给 schema。** 反馈、转写、追问判断三处都加了 `response_json_schema`，形状和提示词里写的 JSON 一样。Google 的结构化输出文档写明，给了 schema，输出是语法正确的 JSON，但值对不对仍要自己检查。所以 `validate()` 里的规则一条没删，证据必须是原话，不许出现情绪词。追问判断的 schema 还把缺的东西限定成三个固定值。
 
-**回复没写完也算坏。** `config.reply_json` 先看模型为什么停。不是正常写完，比如长度到上限或者被安全过滤截断，就直接报 `BadReply` 写明原因，不去解析半截 JSON。解析失败也报 `BadReply`。报错里只写原因和字数，不写内容，因为内容里有候选人的原话。
+**本地再检查一次。** 转写、追问和报告都在重试范围内调用 `config.reply_json`。回复达到长度上限、解析失败或字段不符合约定时，抛出 `BadReply`。fastjsonschema 在本地复用发给模型的三份格式定义，不接收外部传入的定义。服务方明确拦截的请求或回复直接停止，不换凭证重试。追问失败会走已有的异常处理，避免把错误记成回答完整。
 
 **坏回复换下一个 key 重试。** `with_client` 把 `BadReply` 和 429 放一类，同一个模型换下一个 key 再要一次，三个 key 都坏才换下一个模型。这和第 2 节的不吞错误不矛盾。参数写错这类代码 bug 照样直接抛出。坏回复是模型偶尔抽样出错，而且每一次都记日志，不会被藏起来。
 
-**每次失败都记下来。** `with_client` 每失败一次，就往 `maestro.models` 日志写一行，记模型、第几个 key、原因、花了几秒。失败之后最终答上来的那一次也记。拆开计时工具把这些写进结果表的 `fallbacks` 列，另加一列 `slowest_call_s` 记最慢的一次调用。原因分四种，quota 是额度用完，overloaded 是过载，retired 是模型下线，bad reply 是回复坏了。
+**记录重试原因。** 根据 Google 客户端提供的状态码分类。重试日志和计时表不写服务商错误原文。 `with_client` 每失败一次，就往 `maestro.models` 日志写一行，记模型、第几个 key、原因、花了几秒。失败之后最终答上来的那一次也记。拆开计时工具把这些写进结果表的 `fallbacks` 列，另加一列 `slowest_call_s` 记最慢的一次客户端调用，包括失败的尝试。12 月 22 日之前的记录会把应用层重试时间合并。客户端内部重试仍计入同一次调用。原因分四种，quota 是额度用完，overloaded 是过载，retired 是模型下线，bad reply 是回复坏了。
 
 **temperature 不超过 0.3。** `config.MAX_TEMPERATURE` 是 0.3。原来 Quick Practice 出题用 0.9，Live 面试官没设，用的是模型默认值，现在都改成 0.3。反馈 0.2，转写和追问判断 0，不变。`tests/test_temperature.py` 扫描代码里所有写死的 temperature，超过 0.3 就失败。
 
@@ -221,4 +221,4 @@ Live 面试的 token 是另一条路径，用 v1alpha，只轮换 key，不换�
 
 **为什么坏了不直接换模型。** 坏回复是这一次抽样的问题，不是这个模型不能用。同一个模型再要一次最省事，结果也和其他回答可比。
 
-**英文怎么说。** Every call that expects JSON now sends a schema, so Gemini can only return JSON that parses. A reply that stopped early or still fails to parse is treated like a quota error and retried on the next key with the same model, and every failed try is logged with the model, the key number, the reason and how long it took. Temperature is capped at 0.3 everywhere, and a test fails if any call goes above it.
+**英文怎么说。** Each JSON reply is checked locally against the same schema sent to Gemini. We retry malformed replies and stop on explicit safety blocks. Retry logs include the model, key number, reason and duration. Temperature is capped at 0.3 everywhere, and a test fails if any call goes above it.

@@ -76,13 +76,17 @@ def run_once(name, mock=False):
             import backend, logging
             class Keep(logging.Handler):
                 def emit(self, record):
-                    fallbacks.append(record.getMessage()[:140])  # model, key number, reason, seconds, error text
+                    fallbacks.append(record.getMessage()[:140])  # model, key number, reason, seconds
             keep = Keep()
             backend.MODEL_LOG.addHandler(keep)
             def call(fn):
-                t = time.time()
-                out, model = backend.with_client(fn)
-                durations.append(time.time() - t)
+                def timed(client, model):
+                    start = time.monotonic()
+                    try:
+                        return fn(client, model)
+                    finally:
+                        durations.append(time.monotonic() - start)
+                out, model = backend.with_client(timed)
                 models.add(model)
                 return out, model
         with tempfile.TemporaryDirectory() as tmp:

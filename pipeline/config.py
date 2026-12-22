@@ -1,6 +1,8 @@
 """Tunable thresholds and weights. Initial values are assumptions: calibrate them against human-rated samples (eval/)."""
 import json
 
+import fastjsonschema
+
 MODEL_ID = "gemini-2.5-flash"
 MAX_TEMPERATURE = 0.3  # every model call, the live interviewer included, stays at or below this (tests/test_temperature.py)
 FALLBACK_MODELS = ["gemini-flash-latest", "gemini-3.5-flash-lite"]  # tried in order when a model is overloaded (503) or retired (404)
@@ -20,18 +22,25 @@ class BadReply(ValueError):
     """The model answered, but not with usable JSON. backend.with_client retries it on the next key, then the next model."""
 
 
-def reply_json(resp):
+def reply_json(resp, validate):
     """The JSON in a model reply. A reply the model did not finish, or that does not parse, raises BadReply saying why,
     never what it said (it quotes the candidate)."""
     cands = getattr(resp, "candidates", None) or []
     why = getattr(getattr(cands[0], "finish_reason", None), "name", None) if cands else None
+    if getattr(getattr(resp, "prompt_feedback", None), "block_reason", None):
+        raise ValueError("prompt blocked")
+    if why not in (None, "STOP", "MAX_TOKENS", "MALFORMED_FUNCTION_CALL", "OTHER"):
+        raise ValueError(f"reply stopped ({why})")
     text = resp.text or ""
     if why not in (None, "STOP"):
         raise BadReply(f"reply stopped early ({why}) after {len(text)} characters")
     try:
-        return json.loads(text.replace("```json", "").replace("```", "").strip())
-    except ValueError as e:
-        raise BadReply(f"reply is not valid JSON: {e}, {len(text)} characters") from None
+        body = text.strip()
+        if body.startswith("```") and body.endswith("```"):
+            body = body[3:-3].removeprefix("json")
+        return validate(json.loads(body))
+    except (ValueError, fastjsonschema.JsonSchemaException):
+        raise BadReply(f"invalid JSON or schema, {len(text)} characters") from None
 
 
 LIVE_MODEL = "gemini-3.8-live"  # realtime voice interviewer (Live API)
